@@ -2437,13 +2437,56 @@ function Get-StarFastSummary {
 function New-StarOuterTempArchive {
     param([string]$Destination)
     if (Test-Blank $Destination) { throw 'Destination archive path is empty.' }
+    $Destination = [System.IO.Path]::GetFullPath($Destination)
     $destDir = [System.IO.Path]::GetDirectoryName($Destination)
     if (Test-Blank $destDir) { $destDir = (Get-Location).Path }
     [System.IO.Directory]::CreateDirectory($destDir) | Out-Null
     if (-not (Test-DirectoryWritable $destDir)) { throw "Destination folder is not writable: $destDir" }
-    $tempArchive = Join-Path $destDir (([System.IO.Path]::GetFileName($Destination)) + '.tmp')
-    if (Test-Path -LiteralPath $tempArchive) { Remove-Item -LiteralPath $tempArchive -Force -ErrorAction SilentlyContinue }
-    return $tempArchive
+    for ($attempt = 0; $attempt -lt 10; $attempt++) {
+        $tempRoot = Join-Path $destDir ('.smarttar-publish-' + [guid]::NewGuid().ToString('N'))
+        if (Test-Path -LiteralPath $tempRoot) { continue }
+        [System.IO.Directory]::CreateDirectory($tempRoot) | Out-Null
+        $marker = Join-Path $tempRoot 'owner.marker'
+        $stream = $null
+        try {
+            $stream = [System.IO.File]::Open($marker, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        }
+        catch [System.IO.IOException] {
+            if (Test-Path -LiteralPath $marker) { continue }
+            throw
+        }
+        finally {
+            if ($null -ne $stream) { $stream.Dispose() }
+        }
+        return (Join-Path $tempRoot 'archive.star')
+    }
+    throw "Could not reserve a unique temporary archive directory in: $destDir"
+}
+
+function Remove-StarOuterTempArchive {
+    param([string]$TempArchive)
+    if (Test-Blank $TempArchive) { return }
+    $tempRoot = [System.IO.Path]::GetDirectoryName($TempArchive)
+    if (Test-Blank $tempRoot) { return }
+    $marker = Join-Path $tempRoot 'owner.marker'
+    if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) { return }
+
+    try {
+        if (Test-Path -LiteralPath $TempArchive -PathType Leaf) {
+            Remove-Item -LiteralPath $TempArchive -Force -ErrorAction Stop
+        }
+        $remaining = @(Get-ChildItem -LiteralPath $tempRoot -Force -ErrorAction Stop | Where-Object { $_.Name -ne 'owner.marker' })
+        if ($remaining.Count -eq 0) {
+            Remove-Item -LiteralPath $marker -Force -ErrorAction Stop
+            [System.IO.Directory]::Delete($tempRoot, $false)
+        }
+        else {
+            Write-Warning "Temporary archive directory was retained because it contains recovery data: $tempRoot"
+        }
+    }
+    catch {
+        Write-Warning "Could not fully clean temporary archive directory '$tempRoot': $($_.Exception.Message)"
+    }
 }
 
 function Add-StarOuterEntry {
@@ -2495,10 +2538,40 @@ function Add-BlockToStarOuterAndCleanup {
 
 function Complete-StarOuterArchive {
     param([string]$TempArchive, [string]$Destination)
-    if (Test-Blank $TempArchive -or -not (Test-Path -LiteralPath $TempArchive)) { throw 'STAR temp archive does not exist.' }
+    if (Test-Blank $TempArchive -or -not (Test-Path -LiteralPath $TempArchive -PathType Leaf)) { throw 'STAR temp archive does not exist.' }
     if (Test-Blank $Destination) { throw 'Destination archive path is empty.' }
-    if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Force }
-    Move-Item -LiteralPath $TempArchive -Destination $Destination -Force
+    $TempArchive = [System.IO.Path]::GetFullPath($TempArchive)
+    $Destination = [System.IO.Path]::GetFullPath($Destination)
+    $tempRoot = [System.IO.Path]::GetDirectoryName($TempArchive)
+    $marker = Join-Path $tempRoot 'owner.marker'
+    if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) { throw 'STAR temp archive is not in a reserved SmartTAR publish directory.' }
+    if ([System.IO.Path]::GetPathRoot($TempArchive) -ne [System.IO.Path]::GetPathRoot($Destination)) {
+        throw 'STAR temp archive and destination must be on the same volume for safe publication.'
+    }
+
+    if (Test-Path -LiteralPath $Destination) {
+        if (-not (Test-Path -LiteralPath $Destination -PathType Leaf)) { throw "Destination exists but is not a file: $Destination" }
+        $backup = Join-Path $tempRoot 'previous.star'
+        try {
+            [System.IO.File]::Replace($TempArchive, $Destination, $backup)
+        }
+        catch {
+            if (Test-Path -LiteralPath $backup -PathType Leaf) {
+                throw "Atomic archive replacement failed. The previous archive may be recoverable at '$backup'. $($_.Exception.Message)"
+            }
+            throw "Atomic archive replacement failed; the existing destination was not intentionally removed. $($_.Exception.Message)"
+        }
+        try {
+            [System.IO.File]::Delete($backup)
+        }
+        catch {
+            Write-Warning "New archive was published, but the previous archive backup could not be removed: $backup. $($_.Exception.Message)"
+        }
+    }
+    else {
+        [System.IO.File]::Move($TempArchive, $Destination)
+    }
+    Remove-StarOuterTempArchive $TempArchive
 }
 
 function Publish-StarStageBlock {
@@ -2771,19 +2844,24 @@ Continue?
 function Copy-DirectoryContents {
     param([string]$SourceRoot, [string]$DestinationRoot)
 
-    if (-not (Test-Path -LiteralPath $SourceRoot)) { return }
-    if (-not (Test-Path -LiteralPath $DestinationRoot)) { [System.IO.Directory]::CreateDirectory($DestinationRoot) | Out-Null }
+    if (-not (Test-Path -LiteralPath $SourceRoot -PathType Container)) { throw "Extraction source folder does not exist: $SourceRoot" }
+    if (Test-Path -LiteralPath $DestinationRoot) {
+        if (-not (Test-Path -LiteralPath $DestinationRoot -PathType Container)) { throw "Extraction destination is not a folder: $DestinationRoot" }
+    }
+    else {
+        [System.IO.Directory]::CreateDirectory($DestinationRoot) | Out-Null
+    }
 
-    Get-ChildItem -LiteralPath $SourceRoot -Force -ErrorAction SilentlyContinue | ForEach-Object {
-        $target = Join-Path $DestinationRoot $_.Name
-        if ($_.PSIsContainer) {
+    foreach ($item in @(Get-ChildItem -LiteralPath $SourceRoot -Force -ErrorAction Stop)) {
+        $target = Join-Path $DestinationRoot $item.Name
+        if ($item.PSIsContainer) {
             if (-not (Test-Path -LiteralPath $target)) { [System.IO.Directory]::CreateDirectory($target) | Out-Null }
-            Copy-DirectoryContents $_.FullName $target
+            Copy-DirectoryContents $item.FullName $target
         }
         else {
             $targetDir = Split-Path -Parent $target
             if (-not (Test-Blank $targetDir)) { [System.IO.Directory]::CreateDirectory($targetDir) | Out-Null }
-            Copy-Item -LiteralPath $_.FullName -Destination $target -Force
+            Copy-Item -LiteralPath $item.FullName -Destination $target -Force -ErrorAction Stop
         }
     }
 }
@@ -2806,41 +2884,47 @@ function Copy-PayloadToFinalDestination {
             try{(Get-Item -LiteralPath $rawAddTarget -Force).Attributes = [System.IO.FileAttributes]::Directory -bor [System.IO.FileAttributes]::Hidden}catch{}
             $rawAddGuardCreated=$true
         }
-        $primarySource=Join-Path $PayloadRoot (Convert-ToLocalPath $rootName)
-        $primaryTarget=Join-Path $DestinationParent $rootName
-        if(Test-Path -LiteralPath $primarySource){
-            [System.IO.Directory]::CreateDirectory($primaryTarget)|Out-Null;Copy-DirectoryContents $primarySource $primaryTarget
-        }else{
-            $primaryIsVirtual=($null-ne$Manifest.browseIndex-and$null-ne$Manifest.browseIndex.virtualRoots-and@($Manifest.browseIndex.virtualRoots).Count-gt0-and[bool]@($Manifest.browseIndex.virtualRoots)[0])
-            if($primaryIsVirtual){
-                [System.IO.Directory]::CreateDirectory($primaryTarget)|Out-Null
-                foreach($item in @(Get-ChildItem -LiteralPath $PayloadRoot -Force -ErrorAction Stop)){
-                    if([string]$item.Name -ieq 'ADD'){continue};$target=Join-Path $primaryTarget ([string]$item.Name)
-                    if($item.PSIsContainer){[System.IO.Directory]::CreateDirectory($target)|Out-Null;Copy-DirectoryContents $item.FullName $target}else{Copy-Item -LiteralPath $item.FullName -Destination $target -Force -ErrorAction Stop}
+        try {
+            $primarySource=Join-Path $PayloadRoot (Convert-ToLocalPath $rootName)
+            $primaryTarget=Join-Path $DestinationParent $rootName
+            if(Test-Path -LiteralPath $primarySource){
+                [System.IO.Directory]::CreateDirectory($primaryTarget)|Out-Null;Copy-DirectoryContents $primarySource $primaryTarget
+            }else{
+                $primaryIsVirtual=($null-ne$Manifest.browseIndex-and$null-ne$Manifest.browseIndex.virtualRoots-and@($Manifest.browseIndex.virtualRoots).Count-gt0-and[bool]@($Manifest.browseIndex.virtualRoots)[0])
+                if($primaryIsVirtual){
+                    [System.IO.Directory]::CreateDirectory($primaryTarget)|Out-Null
+                    foreach($item in @(Get-ChildItem -LiteralPath $PayloadRoot -Force -ErrorAction Stop)){
+                        if([string]$item.Name -ieq 'ADD'){continue};$target=Join-Path $primaryTarget ([string]$item.Name)
+                        if($item.PSIsContainer){[System.IO.Directory]::CreateDirectory($target)|Out-Null;Copy-DirectoryContents $item.FullName $target}else{Copy-Item -LiteralPath $item.FullName -Destination $target -Force -ErrorAction Stop}
+                    }
                 }
             }
+            $addSource=Join-Path $PayloadRoot 'ADD'
+            if(Test-Path -LiteralPath $addSource){
+                $addTarget=Join-Path $DestinationParent ($rootName+'_ADD')
+                [System.IO.Directory]::CreateDirectory($addTarget)|Out-Null
+                Copy-DirectoryContents $addSource $addTarget
+            }
+            # Compatibility for early 1.4 previews that used separate Added roots.
+            foreach($root in @(Get-StarContentRoots $Manifest)){
+                $name=(Convert-ToTarPath ([string]$root.name)).Trim('/').Trim()
+                if(Test-Blank $name -or $name -ieq $rootName -or $name -ieq 'ADD'){continue}
+                $legacySource=Join-Path $PayloadRoot (Convert-ToLocalPath $name)
+                if(Test-Path -LiteralPath $legacySource){
+                    $legacyTarget=Join-Path $DestinationParent $name
+                    [System.IO.Directory]::CreateDirectory($legacyTarget)|Out-Null
+                    Copy-DirectoryContents $legacySource $legacyTarget
+                }
+            }
+            if(-not(Test-Path -LiteralPath $primaryTarget)){throw 'Multi-root extraction did not create the primary destination.'}
+            if(Test-Path -LiteralPath $addSource){$expectedAddTarget=Join-Path $DestinationParent ($rootName+'_ADD');if(-not(Test-Path -LiteralPath $expectedAddTarget)){throw 'Multi-root extraction did not create the ADD destination.'}}
+            return
         }
-        $addSource=Join-Path $PayloadRoot 'ADD'
-        if(Test-Path -LiteralPath $addSource){
-            $addTarget=Join-Path $DestinationParent ($rootName+'_ADD')
-            [System.IO.Directory]::CreateDirectory($addTarget)|Out-Null
-            Copy-DirectoryContents $addSource $addTarget
-        }
-        # Compatibility for early 1.4 previews that used separate Added roots.
-        foreach($root in @(Get-StarContentRoots $Manifest)){
-            $name=(Convert-ToTarPath ([string]$root.name)).Trim('/').Trim()
-            if(Test-Blank $name -or $name -ieq $rootName -or $name -ieq 'ADD'){continue}
-            $legacySource=Join-Path $PayloadRoot (Convert-ToLocalPath $name)
-            if(Test-Path -LiteralPath $legacySource){
-                $legacyTarget=Join-Path $DestinationParent $name
-                [System.IO.Directory]::CreateDirectory($legacyTarget)|Out-Null
-                Copy-DirectoryContents $legacySource $legacyTarget
+        finally {
+            if($rawAddGuardCreated -and (Test-Path -LiteralPath $rawAddTarget -PathType Container)){
+                try{[System.IO.Directory]::Delete($rawAddTarget,$false)}catch{Write-Warning "Could not remove temporary extraction guard '$rawAddTarget': $($_.Exception.Message)"}
             }
         }
-        if($rawAddGuardCreated -and (Test-Path -LiteralPath $rawAddTarget -PathType Container)){Remove-Item -LiteralPath $rawAddTarget -Recurse -Force -ErrorAction Stop}
-        if(-not(Test-Path -LiteralPath $primaryTarget)){throw 'Multi-root extraction did not create the primary destination.'}
-        if(Test-Path -LiteralPath $addSource){$expectedAddTarget=Join-Path $DestinationParent ($rootName+'_ADD');if(-not(Test-Path -LiteralPath $expectedAddTarget)){throw 'Multi-root extraction did not create the ADD destination.'}}
-        return
     }
     if(($sourceType -eq 'DriveRoot' -or $sourceType -eq 'Folder') -and -not(Test-Blank $rootName)){
         $safeRootLeaf=Split-Path -Leaf (Convert-ToLocalPath $rootName)
@@ -3758,7 +3842,7 @@ function Add-SmartArchive {
     $Source=Normalize-ArchiveSourcePath $Source
     if(-not(Test-Path -LiteralPath $Source)){throw 'ADD source path does not exist.'}
     $work=New-SafeWorkRoot 'add' $Destination
-    $published=$false;$tempArchive=Join-Path ([System.IO.Path]::GetDirectoryName($Destination)) (([System.IO.Path]::GetFileName($Destination))+'.adding.tmp')
+    $published=$false;$tempArchive=''
     try{
         Set-BusyStatus 'Reading existing STAR archive...'
         $old=Get-StarOuterData $TarPath $Destination $work $false
@@ -3802,8 +3886,8 @@ function Add-SmartArchive {
         }
         $newManifest=Merge-StarAddManifest $manifest $miniData.Manifest $crossAliases $addInfo $newBlocks
         $canonical=Test-StarCanonicalTailLayout $Destination $manifest
-        if(Test-Path -LiteralPath $tempArchive){Remove-Item -LiteralPath $tempArchive -Force}
-        Copy-Item -LiteralPath $Destination -Destination $tempArchive -Force
+        $tempArchive=New-StarOuterTempArchive $Destination
+        [System.IO.File]::Copy($Destination,$tempArchive,$false)
         Reset-StarTempToCanonicalDataEnd $tempArchive ([int64]$manifest.outerLayout.truncateOffset)
         foreach($block in $newBlocks){Add-StarOuterEntry $TarPath $tempArchive $appendRoot ([string]$block.path) 'ADD block append failed.'}
         $newDataLayout=Get-StarOuterTarLayout $tempArchive
@@ -3817,7 +3901,7 @@ function Add-SmartArchive {
         Complete-StarOuterArchive $tempArchive $Destination;$published=$true
         return [pscustomobject]@{ Root=$addInfo.Name;Batch=$addInfo.Batch;SourceName=$addInfo.SourceName;Generation=$addInfo.Generation;NewBlocks=$newBlocks.Count;CrossAliases=@($crossAliases).Count }
     }finally{
-        if(-not $published -and (Test-Path -LiteralPath $tempArchive)){Remove-Item -LiteralPath $tempArchive -Force -ErrorAction SilentlyContinue}
+        if(-not $published){Remove-StarOuterTempArchive $tempArchive}
         Remove-SmartTarWorkAndRoot $work
     }
 }
@@ -3830,7 +3914,10 @@ function Add-SmartArchive {
 function Compress-SmartArchive {
     param([string]$TarPath,[string]$Source,[string]$Destination,[string]$Mode,[bool]$AllowInternalSmartTarSource=$false)
     if(-not(Test-Path -LiteralPath $TarPath)){throw 'tar.exe was not found.'};$Source=Normalize-ArchiveSourcePath $Source;if(-not(Test-Path -LiteralPath $Source)){throw 'Source path does not exist.'}
-    if(Test-Path -LiteralPath $Destination){Remove-Item -LiteralPath $Destination -Force};if($Mode-notin@('Balanced','Smart','Solid','Store')){$Mode='Balanced'}
+    if(Test-Blank $Destination){throw 'Destination archive path is empty.'};$Destination=[System.IO.Path]::GetFullPath($Destination);$sourceFull=[System.IO.Path]::GetFullPath($Source)
+    if($sourceFull.Equals($Destination,[System.StringComparison]::OrdinalIgnoreCase)){throw 'Destination archive path cannot be the source path.'}
+    if(Test-Path -LiteralPath $Destination -PathType Container){throw "Destination archive path is a folder: $Destination"}
+    if($Mode-notin@('Balanced','Smart','Solid','Store')){$Mode='Balanced'}
     $smartTarTemp=Get-SmartTarWritableStandardTempRoot
     if($AllowInternalSmartTarSource){$sourceFull=[System.IO.Path]::GetFullPath($Source).TrimEnd([char]92,[char]47);$tempFull=[System.IO.Path]::GetFullPath($smartTarTemp).TrimEnd([char]92,[char]47);if(-not($sourceFull.StartsWith($tempFull+[System.IO.Path]::DirectorySeparatorChar,[System.StringComparison]::OrdinalIgnoreCase))){throw 'Internal SmartTAR source override is allowed only below SmartTAR temp.'}}
     $planWork=New-SafeWorkRoot 'plan' $Destination;$script:SourceEnumerationExcludedRoots=if($AllowInternalSmartTarSource){@()}else{@($smartTarTemp)}
@@ -3846,8 +3933,10 @@ function Compress-SmartArchive {
         $blocksDir=Join-Path $work 'blocks';[System.IO.Directory]::CreateDirectory($blocksDir)|Out-Null
         if($Mode-eq'Solid'-and$groups.Contains('solid')){$groups.solid.Method=Select-AutoSolidMethod $capabilities $profile $script:adaptiveStats;$groups.solid.Reason='Solid single-block method selected from content profile.'}
         $store=Select-TarMethod $capabilities 'store' $false;$outerTemp=New-StarOuterTempArchive $Destination;$blocks=Build-AndPublishBlocksSequential $TarPath $groups $blocksDir $work $structureStage $dirCount $store $allowCopy $outerTemp;if($blocks.Count-lt1){throw 'No blocks were created.'}
-        $manifest=Build-Manifest $Source $sourceItem $sourceLeaf $Mode $capabilities $profile $blocks;$layout=Get-StarOuterTarLayout $outerTemp;[void](Publish-StarCatalogAndManifest $TarPath $outerTemp $work $manifest ([int64]$layout.EndOfEntriesOffset));Complete-StarOuterArchive $outerTemp $Destination;$published=$true
-    }finally{if(-not$published-and-not(Test-Blank $outerTemp)-and(Test-Path -LiteralPath $outerTemp)){Remove-Item -LiteralPath $outerTemp -Force -ErrorAction SilentlyContinue};if(-not(Test-Blank $work)){Remove-SmartTarWorkAndRoot $work};Remove-SmartTarWorkAndRoot $planWork;$script:SourceEnumerationExcludedRoots=@()}
+        $manifest=Build-Manifest $Source $sourceItem $sourceLeaf $Mode $capabilities $profile $blocks;$layout=Get-StarOuterTarLayout $outerTemp;[void](Publish-StarCatalogAndManifest $TarPath $outerTemp $work $manifest ([int64]$layout.EndOfEntriesOffset))
+        $checkRoot=Join-Path $work 'publish_check';[System.IO.Directory]::CreateDirectory($checkRoot)|Out-Null;$checked=Read-StarArchiveManifest $TarPath $outerTemp $checkRoot;[void](Test-StarCanonicalTailLayout $outerTemp $checked);[void](Test-StarOuterBlockHashes $TarPath $outerTemp $blocks $checkRoot)
+        Complete-StarOuterArchive $outerTemp $Destination;$published=$true
+    }finally{if(-not$published){Remove-StarOuterTempArchive $outerTemp};if(-not(Test-Blank $work)){Remove-SmartTarWorkAndRoot $work};Remove-SmartTarWorkAndRoot $planWork;$script:SourceEnumerationExcludedRoots=@()}
 }
 
 # ============================================================================
